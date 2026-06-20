@@ -20,12 +20,16 @@ import winreg
 from datetime import datetime
 
 import comtypes
+import ctypes
 from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtWidgets import QAction, QApplication, QDialog, QLabel, QMessageBox, QPushButton, QSystemTrayIcon, QVBoxLayout
 from qfluentwidgets import FluentIcon, setTheme, Theme, SystemTrayMenu
 from qfluentwidgets.common.config import qconfig
 
 from core.audio_controller import AudioController
+from core.config import config
+from core.i18n import _
+from ui.settings_dialog import SettingsDialog
 from pycaw.pycaw import AudioUtilities
 
 logging.basicConfig(
@@ -67,9 +71,9 @@ def uninit_com():
 class BlueEarKnobTray:
     """纯系统托盘应用"""
 
-    _DATA_DIR = os.path.join(os.path.expanduser("~"), ".blueearknob")
-    _STATE_FILE = os.path.join(_DATA_DIR, "state.json")
-    _LOG_FILE = os.path.join(_DATA_DIR, "operations.log")
+    # 数据目录从 config 读取
+    _STATE_FILE = config.state_file
+    _LOG_FILE = config.log_file
 
     def __init__(self):
         self._ac = AudioController()
@@ -95,7 +99,7 @@ class BlueEarKnobTray:
         app = QApplication.instance()
         self._tray = QSystemTrayIcon(app)
         self._set_tray_icon()
-        self._tray.setToolTip("BlueEarKnob — 音频声道控制器")
+        self._tray.setToolTip(f"BlueEarKnob — {_("音频声道控制器")}")
 
         qconfig.themeChangedFinished.connect(self._on_theme_changed)
         self._tray.show()
@@ -103,19 +107,13 @@ class BlueEarKnobTray:
     def _set_tray_icon(self):
         self._tray.setIcon(FluentIcon.HEADPHONE.qicon())
 
-    def _notify(self, title: str, msg: str, duration: int = 3000):
-        try:
-            self._tray.showMessage(title, msg, QSystemTrayIcon.Information, duration)
-        except Exception as e:
-            logger.warning("托盘通知失败: %s", e)
-
     def _on_theme_changed(self):
         self._set_tray_icon()
 
     # ── 持久化 ────────────────────────────────────────────────────
 
     def _ensure_data_dir(self):
-        os.makedirs(self._DATA_DIR, exist_ok=True)
+        os.makedirs(config.data_dir, exist_ok=True)
 
     def _save_state(self):
         """保存当前音量恢复值到文件，重启后可以恢复"""
@@ -145,6 +143,8 @@ class BlueEarKnobTray:
 
     def _log_op(self, action: str, detail: str = ""):
         """记录操作日志"""
+        if not config.get("log_enabled"):
+            return
         self._ensure_data_dir()
         try:
             ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -162,14 +162,14 @@ class BlueEarKnobTray:
         self._menu = SystemTrayMenu()
 
         # ── 左耳 ──
-        self._left_action = QAction("左耳: 已开启")
+        self._left_action = QAction(_("左耳: 已开启"))
         self._left_action.setCheckable(True)
         self._left_action.setChecked(True)
         self._left_action.setEnabled(False)
         self._left_action.triggered.connect(self._on_left_toggled)
 
         # ── 右耳 ──
-        self._right_action = QAction("右耳: 已开启")
+        self._right_action = QAction(_("右耳: 已开启"))
         self._right_action.setCheckable(True)
         self._right_action.setChecked(True)
         self._right_action.setEnabled(False)
@@ -180,7 +180,7 @@ class BlueEarKnobTray:
         self._menu.addSeparator()
 
         # ── 全部静音 ──
-        self._mute_all_action = QAction("全部静音")
+        self._mute_all_action = QAction(_("全部静音"))
         self._mute_all_action.setEnabled(False)
         self._mute_all_action.triggered.connect(self._on_mute_all_toggled)
         self._menu.addAction(self._mute_all_action)
@@ -188,26 +188,26 @@ class BlueEarKnobTray:
         self._menu.addSeparator()
 
         # ── 当前设备（只读显示）──
-        self._device_info = QAction("当前设备: 加载中...")
+        self._device_info = QAction(_("当前设备: 加载中..."))
         self._device_info.setEnabled(False)
         self._menu.addAction(self._device_info)
 
         self._menu.addSeparator()
 
         # ── 设备属性 ──
-        dev_prop_action = QAction("设备属性")
+        dev_prop_action = QAction(_("设备属性"))
         dev_prop_action.triggered.connect(self._open_device_properties)
         self._menu.addAction(dev_prop_action)
 
         # ── 设置 ──
-        settings_action = QAction("设置")
+        settings_action = QAction((_("设置")))
         settings_action.triggered.connect(self._open_settings)
         self._menu.addAction(settings_action)
 
         self._menu.addSeparator()
 
         # ── 退出 ──
-        exit_action = QAction("退出")
+        exit_action = QAction((_("退出")))
         exit_action.triggered.connect(self._quit)
         self._menu.addAction(exit_action)
 
@@ -226,7 +226,7 @@ class BlueEarKnobTray:
 
         if not ok:
             self._device_connected = False
-            self._device_info.setText("当前设备: 无可用设备")
+            self._device_info.setText(_("当前设备: 无可用设备"))
             self._tray.setToolTip("BlueEarKnob — 无可用设备")
             self._update_mute_controls()
             return
@@ -235,14 +235,20 @@ class BlueEarKnobTray:
         self._is_stereo = channel_count >= 2
         self._current_device_name = name
 
+        # 设备切换时按设置重置静音状态
+        if config.get("reset_mute_on_switch"):
+            self._left_muted = False
+            self._right_muted = False
+            self._both_muted = False
+
         # 更新设备名称显示
         short_name = name[:40] + "..." if name and len(name) > 40 else (name or "未知设备")
-        self._device_info.setText(f"当前设备: {short_name}")
+        self._device_info.setText(f'{_("当前设备:")} {short_name}')
         self._tray.setToolTip(f"BlueEarKnob — {name}")
 
         if not self._is_stereo:
             logger.info("设备 %s 为单声道，禁用声道控制", name)
-            self._device_info.setText(f"当前设备: {short_name} (单声道)")
+            self._device_info.setText(f'{_("当前设备:")} {short_name}')
             self._update_mute_controls()
             return
 
@@ -272,7 +278,7 @@ class BlueEarKnobTray:
                 self._right_prev_vol = ch0 if ch1 < 0.01 else ch1
                 # 双耳都静音时默认 50%
                 if self._left_prev_vol < 0.01 and self._right_prev_vol < 0.01:
-                    self._left_prev_vol = self._right_prev_vol = 0.5
+                    self._left_prev_vol = self._right_prev_vol = config.get("default_restore_vol", 50) / 100
 
                 self._left_muted = ch0 < 0.01
                 self._right_muted = ch1 < 0.01
@@ -281,9 +287,9 @@ class BlueEarKnobTray:
 
         self._left_action.setChecked(not self._left_muted)
         self._right_action.setChecked(not self._right_muted)
-        self._left_action.setText("左耳: 已静音" if self._left_muted else "左耳: 已开启")
-        self._right_action.setText("右耳: 已静音" if self._right_muted else "右耳: 已开启")
-        self._mute_all_action.setText("取消全部静音" if self._both_muted else "全部静音")
+        self._left_action.setText(_("左耳: 已静音") if self._left_muted else _("左耳: 已开启"))
+        self._right_action.setText(_("右耳: 已静音") if self._right_muted else _("右耳: 已开启"))
+        self._mute_all_action.setText(_("取消全部静音") if self._both_muted else _("全部静音"))
 
         self._update_mute_controls()
         logger.info("自动绑定默认设备: %s（声道: %d）", name, channel_count)
@@ -299,11 +305,15 @@ class BlueEarKnobTray:
             vols = self._ac.get_current_volumes()
             other_vol = vols[1] if len(vols) >= 2 else 0.5
             # 另一耳也有声音 → 同步；另一耳也静音了 → 用自己的保存值
-            sync_vol = other_vol if other_vol > 0.01 else self._left_prev_vol
+            # 按设置选择同步策略
+            if config.get("unmute_sync_mode") == "sync":
+                sync_vol = other_vol if other_vol > 0.01 else config.get("backup_restore_vol", 30) / 100
+            else:
+                sync_vol = self._left_prev_vol
             self._ac.set_channel_volume(0, sync_vol)
             if self._ac.get_mute():
                 self._ac.set_mute(False)
-            self._left_action.setText("左耳: 已开启")
+            self._left_action.setText(_("左耳: 已开启"))
             self._log_op("左耳取消静音", f"音量 {int(sync_vol * 100)}%")
             logger.info("左耳已开启（音量: %d%%）", int(sync_vol * 100))
         else:
@@ -311,7 +321,7 @@ class BlueEarKnobTray:
             if len(vols) >= 1:
                 self._left_prev_vol = vols[0]
             self._ac.set_channel_volume(0, 0.0)
-            self._left_action.setText("左耳: 已静音")
+            self._left_action.setText(_("左耳: 已静音"))
             self._log_op("左耳静音")
             logger.info("左耳已静音")
         self._left_muted = not enabled
@@ -327,11 +337,14 @@ class BlueEarKnobTray:
             vols = self._ac.get_current_volumes()
             other_vol = vols[0] if len(vols) >= 1 else 0.5
             # 另一耳也有声音 → 同步；另一耳也静音了 → 用自己的保存值
-            sync_vol = other_vol if other_vol > 0.01 else self._right_prev_vol
+            if config.get("unmute_sync_mode") == "sync":
+                sync_vol = other_vol if other_vol > 0.01 else config.get("backup_restore_vol", 30) / 100
+            else:
+                sync_vol = self._right_prev_vol
             self._ac.set_channel_volume(1, sync_vol)
-            if self._ac.get_mute():
+            if config.get("unmute_release_system") and self._ac.get_mute():
                 self._ac.set_mute(False)
-            self._right_action.setText("右耳: 已开启")
+            self._right_action.setText(_("右耳: 已开启"))
             self._log_op("右耳取消静音", f"音量 {int(sync_vol * 100)}%")
             logger.info("右耳已开启（音量: %d%%）", int(sync_vol * 100))
         else:
@@ -339,7 +352,7 @@ class BlueEarKnobTray:
             if len(vols) >= 2:
                 self._right_prev_vol = vols[1]
             self._ac.set_channel_volume(1, 0.0)
-            self._right_action.setText("右耳: 已静音")
+            self._right_action.setText(_("右耳: 已静音"))
             self._log_op("右耳静音")
             logger.info("右耳已静音")
         self._right_muted = not enabled
@@ -356,16 +369,16 @@ class BlueEarKnobTray:
             # 先恢复各声道音量（在静音状态下设好），再解除全局静音
             self._ac.set_channel_volume(0, self._left_prev_vol)
             self._ac.set_channel_volume(1, self._right_prev_vol)
-            if self._ac.get_mute():
+            if config.get("unmute_release_system") and self._ac.get_mute():
                 self._ac.set_mute(False)
             self._left_muted = False
             self._right_muted = False
             self._both_muted = False
             self._left_action.setChecked(True)
             self._right_action.setChecked(True)
-            self._left_action.setText("左耳: 已开启")
-            self._right_action.setText("右耳: 已开启")
-            self._mute_all_action.setText("全部静音")
+            self._left_action.setText(_("左耳: 已开启"))
+            self._right_action.setText(_("右耳: 已开启"))
+            self._mute_all_action.setText(_("全部静音"))
             self._log_op("全部取消静音", f"左 {int(self._left_prev_vol * 100)}% 右 {int(self._right_prev_vol * 100)}%")
             logger.info("全部取消静音")
         else:
@@ -385,11 +398,11 @@ class BlueEarKnobTray:
             self._both_muted = True
             self._left_action.setChecked(False)
             self._right_action.setChecked(False)
-            self._left_action.setText("左耳: 已静音")
-            self._right_action.setText("右耳: 已静音")
-            self._mute_all_action.setText("取消全部静音")
-            self._log_op("全部静音", f"已保存 左 {int(self._left_prev_vol * 100)}% 右 {int(self._right_prev_vol * 100)}%")
-            logger.info("全部静音")
+            self._left_action.setText(_("左耳: 已静音"))
+            self._right_action.setText(_("右耳: 已静音"))
+            self._mute_all_action.setText(_("取消全部静音"))
+            self._log_op(_("全部静音"), f"已保存 左 {int(self._left_prev_vol * 100)}% 右 {int(self._right_prev_vol * 100)}%")
+            logger.info(_("全部静音"))
         self._save_state()
 
     # ── 控件状态更新 ───────────────────────────────────────────
@@ -403,10 +416,10 @@ class BlueEarKnobTray:
     def _update_mute_all_state(self):
         if self._left_muted and self._right_muted:
             self._both_muted = True
-            self._mute_all_action.setText("取消全部静音")
+            self._mute_all_action.setText(_("取消全部静音"))
         else:
             self._both_muted = False
-            self._mute_all_action.setText("全部静音")
+            self._mute_all_action.setText(_("全部静音"))
 
     # ── 轮询 ────────────────────────────────────────────────────
 
@@ -436,7 +449,7 @@ class BlueEarKnobTray:
         if not vols:
             logger.warning("设备已断开")
             self._device_connected = False
-            self._device_info.setText("当前设备: 已断开")
+            self._device_info.setText(_("当前设备: 已断开"))
             self._tray.setToolTip("BlueEarKnob — 设备已断开")
             self._update_mute_controls()
 
@@ -452,21 +465,8 @@ class BlueEarKnobTray:
 
     def _open_settings(self):
         """打开程序设置窗口"""
-        dlg = QDialog()
-        dlg.setWindowTitle("BlueEarKnob 设置")
-        dlg.setFixedSize(400, 300)
-        lo = QVBoxLayout(dlg)
-        lo.addStretch()
-        lb = QLabel("设置功能待实现")
-        lb.setAlignment(Qt.AlignCenter)
-        lo.addWidget(lb)
-        lo.addStretch()
-        btn = QPushButton("关闭")
-        btn.clicked.connect(dlg.accept)
-        lo.addWidget(btn)
+        dlg = SettingsDialog()
         dlg.exec_()
-
-    # ── 退出 ────────────────────────────────────────────────────
 
     def _quit(self):
         self._poll_timer.stop()
@@ -492,6 +492,12 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("BlueEarKnob")
     app.setQuitOnLastWindowClosed(False)
+
+    # 设置 AppUserModelID 确保 Windows 通知可正常弹出
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("BlueEarKnob")
+    except Exception:
+        pass
 
     setTheme(Theme.AUTO)
 
