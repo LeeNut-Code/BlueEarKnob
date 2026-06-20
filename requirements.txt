@@ -1,0 +1,4 @@
+PyQt5>=5.15
+pycaw>=20230217
+comtypes>=1.1.14
+# PyQt-Fluent-Widgets>=1.11.0
